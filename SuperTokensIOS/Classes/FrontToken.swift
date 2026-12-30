@@ -160,13 +160,13 @@ internal class FrontToken {
         // Check the start and end of onUnauthorisedResponse
         // As a side-effect we reload the anti-csrf token to check if it was changed by another tab.
         guard Utils.saveLastAccessTokenUpdate() else {
-            SDKStorage.clearSessionStorage()
+            SDKStorage.clearAfterFailedWrite()
             return FrontTokenUpdateResult(success: false, shouldFirePayloadUpdated: false)
         }
 
         let result = FrontToken.setFrontTokenWithoutFiringEvent(frontToken: frontToken)
         guard result.success else {
-            SDKStorage.clearSessionStorage()
+            SDKStorage.clearAfterFailedWrite()
             return result
         }
 

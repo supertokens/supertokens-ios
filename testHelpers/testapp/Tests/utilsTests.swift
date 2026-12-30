@@ -61,8 +61,8 @@ private class DuplicateOnAddKeychainClient: KeychainClient {
     private(set) var updateCalls = 0
     private(set) var addCalls = 0
 
-    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
-        return (errSecItemNotFound, nil)
+    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?, accessibility: String?) {
+        return (errSecItemNotFound, nil, nil)
     }
 
     func set(_ query: [String: Any]) -> OSStatus {
@@ -83,8 +83,8 @@ private class DuplicateOnAddKeychainClient: KeychainClient {
 private class CapturingKeychainClient: KeychainClient {
     private(set) var lastSetQuery: [String: Any]?
 
-    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
-        return (errSecItemNotFound, nil)
+    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?, accessibility: String?) {
+        return (errSecItemNotFound, nil, nil)
     }
 
     func set(_ query: [String: Any]) -> OSStatus {
@@ -396,12 +396,12 @@ class utilsTest: XCTestCase {
         XCTAssertEqual(keychain.updateCalls, 2)
     }
 
-    func testKeychainTokenStorageUsesWhenUnlockedAccessibilityByDefault() {
+    func testKeychainTokenStorageAddsItemsReadableAfterFirstUnlock() {
         let keychain = CapturingKeychainClient()
         let storage = KeychainTokenStorage(service: "io.supertokens.test.accessibility", keychain: keychain)
 
         XCTAssertTrue(storage.set("token", value: "value"))
-        XCTAssertEqual(keychain.lastSetQuery?[kSecAttrAccessible as String] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+        XCTAssertEqual(keychain.lastSetQuery?[kSecAttrAccessible as String] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
     }
 
     func testConfiguredUserDefaultsSuiteDoesNotChangeActiveKeychainService() {

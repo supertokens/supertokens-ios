@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changes
+
+- Session tokens are now stored in the Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` instead of `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so that sessions keep working while the device is locked. Tokens stay encrypted from a restart until the first unlock, but are no longer protected each time the device locks. They still never move to another device. Existing items are migrated when the SDK is initialized or first reads them while the device is unlocked, and stay readable by earlier versions.
+- While the Keychain is unavailable, which is still possible before the first unlock after a restart, a stored session is reported as unavailable instead of missing. Intercepted requests, `attemptRefreshingSession`, `getUserId`, `getAccessTokenPayloadSecurely` and `signOut` return a `generalError`, and nothing is sent to the backend. `doesSessionExist` returns `true`, getters that return an optional return `nil`, and `getSessionSnapshot` contains no values.
+
 ### Fixes
 
+- The session is no longer erased, and `UNAUTHORISED` and `SIGN_OUT` no longer fire, because the device is locked. Other Keychain write failures still clear the session.
+- `initialize` no longer throws when `keychainAccessGroup` is set and the device hasn't been unlocked since it restarted.
 - A successful refresh response is no longer discarded when a later request updates the access token first. The new refresh token is always saved, and the more recent access token and payload are kept.
 - A refresh response for a header-based session that is missing any of its tokens is now reported as an error. A new refresh token in the response is still saved, so that the next refresh uses it; without one, the stored session is left unchanged. Previously part of the response was stored and the refresh was reported as successful.
 - A failed refresh no longer fires `SIGN_OUT` or `UNAUTHORISED` unless the session was actually removed, for example on a 5xx response.

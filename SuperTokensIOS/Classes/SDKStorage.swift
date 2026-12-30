@@ -5,20 +5,27 @@ internal protocol TokenStorage {
     func get(_ name: String) -> String?
     func set(_ name: String, value: String) -> Bool
     func remove(_ name: String) -> Bool
+    /// Whether the last operation couldn't read or update its item only because the device is locked.
+    var isTemporarilyUnavailable: Bool { get }
+}
+
+extension TokenStorage {
+    var isTemporarilyUnavailable: Bool { return false }
 }
 
 internal protocol KeychainClient {
-    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?)
+    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?, accessibility: String?)
     func set(_ query: [String: Any]) -> OSStatus
     func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus
     func remove(_ query: [String: Any]) -> OSStatus
 }
 
 internal class SystemKeychainClient: KeychainClient {
-    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+    func get(_ query: [String: Any]) -> (status: OSStatus, data: Data?, accessibility: String?) {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return (status, result as? Data)
+        let item = result as? [String: Any]
+        return (status, item?[kSecValueData as String] as? Data, item?[kSecAttrAccessible as String] as? String)
     }
 
     func set(_ query: [String: Any]) -> OSStatus {
@@ -35,10 +42,17 @@ internal class SystemKeychainClient: KeychainClient {
 }
 
 internal class KeychainTokenStorage: TokenStorage {
+    private static let accessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+    /// Used by v0.5.0 to v0.5.4. Another target sharing the access group may still add items with it.
+    private static let previousAccessibility = kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
+
     private let service: String
     private let accessGroup: String?
     private let keychain: KeychainClient
     private(set) var lastErrorStatus: OSStatus?
+    private var failedMigrations: Set<String> = []
+
+    var isTemporarilyUnavailable: Bool { return lastErrorStatus == errSecInteractionNotAllowed }
 
     init(service: String = "io.supertokens.session", accessGroup: String? = nil, keychain: KeychainClient = SystemKeychainClient()) {
         self.service = service
@@ -49,6 +63,7 @@ internal class KeychainTokenStorage: TokenStorage {
     func get(_ name: String) -> String? {
         var query = baseQuery(name)
         query[kSecReturnData as String] = true
+        query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         let result = keychain.get(query)
@@ -58,7 +73,23 @@ internal class KeychainTokenStorage: TokenStorage {
         }
 
         lastErrorStatus = nil
+        if result.accessibility == Self.previousAccessibility {
+            migrateAccessibility(name)
+        }
         return String(data: data, encoding: .utf8)
+    }
+
+    private func migrateAccessibility(_ name: String) {
+        guard !failedMigrations.contains(name) else { return }
+
+        // Leaves out the value so that this can't overwrite a token another target saved since the read.
+        let status = keychain.update(baseQuery(name), attributes: [kSecAttrAccessible as String: Self.accessibility])
+        guard status != errSecSuccess else { return }
+
+        recordErrorStatus(status)
+        if status != errSecItemNotFound && status != errSecInteractionNotAllowed {
+            failedMigrations.insert(name)
+        }
     }
 
     func set(_ name: String, value: String) -> Bool {
@@ -67,7 +98,7 @@ internal class KeychainTokenStorage: TokenStorage {
         }
 
         let query = baseQuery(name)
-        let update: [String: Any] = [kSecValueData as String: data]
+        let update: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: Self.accessibility]
         let updateStatus = keychain.update(query, attributes: update)
 
         if updateStatus == errSecSuccess {
@@ -82,7 +113,7 @@ internal class KeychainTokenStorage: TokenStorage {
 
         var addQuery = query
         addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addQuery[kSecAttrAccessible as String] = Self.accessibility
 
         let addStatus = keychain.set(addQuery)
         if addStatus == errSecSuccess {
@@ -141,10 +172,13 @@ internal class KeychainTokenStorage: TokenStorage {
     }
 
     private func recordErrorStatus(_ status: OSStatus) {
-        if status != errSecItemNotFound {
-            lastErrorStatus = status
-            print("SuperTokens: Keychain operation failed with OSStatus \(status)")
+        guard status != errSecItemNotFound else {
+            lastErrorStatus = nil
+            return
         }
+
+        lastErrorStatus = status
+        print("SuperTokens: Keychain operation failed with OSStatus \(status)")
     }
 }
 
@@ -154,21 +188,50 @@ internal class SDKStorage {
     private static let defaultKeychainService = "io.supertokens.session"
     private static let storageKeyPrefix = "st-storage-item-"
     private static var tokenStorage: TokenStorage = KeychainTokenStorage()
+    internal static var keychainClient: KeychainClient = SystemKeychainClient()
+    internal static let unavailableError = SuperTokensError.generalError(message: "Session storage is unavailable until the device is unlocked")
+    // Guarded by the session coordinator's lock, like every storage operation.
+    private static var wasUnavailable = false
 
     @discardableResult
     internal static func configure(userDefaultsSuiteName: String?, keychainAccessGroup: String?, apiDomain: String? = nil, apiBasePath: String? = nil) -> Bool {
         // userDefaultsSuiteName is only for legacy UserDefaults migration; active sharing uses keychainAccessGroup.
         let keychainStorage = KeychainTokenStorage(
             service: keychainService(apiDomain: apiDomain, apiBasePath: apiBasePath),
-            accessGroup: keychainAccessGroup
+            accessGroup: keychainAccessGroup,
+            keychain: keychainClient
         )
         tokenStorage = keychainStorage
 
         if keychainAccessGroup != nil {
-            return keychainStorage.canStoreTokens()
+            guard keychainStorage.canStoreTokens() || keychainStorage.isTemporarilyUnavailable else { return false }
         }
 
+        // Migrates items from earlier versions now, while the device is most likely to be unlocked.
+        _ = canUpdateSession()
         return true
+    }
+
+    /// Runs `body` and reports whether the device being locked stopped any of its storage operations.
+    /// Call it with the session coordinator's lock held.
+    internal static func trackingAvailability<T>(_ body: () -> T) -> (value: T, isUnavailable: Bool) {
+        let wasUnavailableBefore = wasUnavailable
+        wasUnavailable = false
+        let value = body()
+        let isUnavailable = wasUnavailable
+        wasUnavailable = wasUnavailableBefore || isUnavailable
+        return (value, isUnavailable)
+    }
+
+    /// Whether every stored session value can be read and, once migrated, updated even if the device locks.
+    internal static func canUpdateSession() -> Bool {
+        return !SessionStateCoordinator.snapshot {
+            sessionKeysInRemovalOrder().forEach { _ = getUnlocked($0) }
+        }.isStorageUnavailable
+    }
+
+    private static func recordAvailability() {
+        wasUnavailable = wasUnavailable || tokenStorage.isTemporarilyUnavailable
     }
 
     internal static func setTokenStorageForTests(_ storage: TokenStorage) {
@@ -192,7 +255,9 @@ internal class SDKStorage {
     }
 
     private static func getUnlocked(_ key: String) -> String? {
-        if let value = tokenStorage.get(key) {
+        let value = tokenStorage.get(key)
+        recordAvailability()
+        if value != nil || tokenStorage.isTemporarilyUnavailable {
             return value
         }
 
@@ -200,7 +265,9 @@ internal class SDKStorage {
             return nil
         }
 
-        if tokenStorage.set(key, value: legacyValue) {
+        let didMigrate = tokenStorage.set(key, value: legacyValue)
+        recordAvailability()
+        if didMigrate {
             Utils.getUserDefaults().removeObject(forKey: key)
             Utils.getUserDefaults().synchronize()
             return legacyValue
@@ -218,7 +285,9 @@ internal class SDKStorage {
             return remove(key)
         }
 
-        guard tokenStorage.set(key, value: value) else {
+        let didStore = tokenStorage.set(key, value: value)
+        recordAvailability()
+        guard didStore else {
             return false
         }
 
@@ -233,9 +302,16 @@ internal class SDKStorage {
 
     private static func removeUnlocked(_ key: String) -> Bool {
         let keychainRemoved = tokenStorage.remove(key)
+        recordAvailability()
         Utils.getUserDefaults().removeObject(forKey: key)
         Utils.getUserDefaults().synchronize()
         return keychainRemoved
+    }
+
+    /// Fails closed, unless the write failed only because the device is locked.
+    internal static func clearAfterFailedWrite() {
+        guard !wasUnavailable else { return }
+        clearSessionStorage()
     }
 
     @discardableResult

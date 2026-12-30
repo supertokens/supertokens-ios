@@ -168,6 +168,12 @@ public class SuperTokensURLProtocol: URLProtocol {
             onGenerationChange?()
             return
         }
+
+        // Without the stored tokens, the backend would treat a signed-in user as signed out.
+        if sessionSnapshot.isStorageUnavailable {
+            resolveToUser(data: nil, response: nil, error: SDKStorage.unavailableError)
+            return
+        }
         
         let apiRequest = mutableRequest.copy() as! URLRequest
         let isRefreshRequest = apiRequest.url?.absoluteString == SuperTokens.refreshTokenUrl
@@ -195,6 +201,11 @@ public class SuperTokensURLProtocol: URLProtocol {
                 if case .failed(let committedGeneration) = tokenUpdate {
                     (URLProtocol.property(forKey: Self.signOutOwnershipKey, in: self.request) as? SignOutOwnership)?.admit(committedGeneration)
                     self.resolveToUser(data: nil, response: nil, error: SuperTokensError.generalError(message: "Could not update session storage"))
+                    return
+                }
+
+                if case .storageUnavailable = tokenUpdate {
+                    self.resolveToUser(data: nil, response: nil, error: SDKStorage.unavailableError)
                     return
                 }
 
@@ -312,9 +323,12 @@ public class SuperTokensURLProtocol: URLProtocol {
         self.client?.urlProtocolDidFinishLoading(self)
     }
     
-    private static func statusAfterStaleResponse() -> UnauthorisedResponse.UnauthorisedStatus {
-        let currentState = SessionStateCoordinator.snapshot { Utils.getLocalSessionState() }.value
-        return currentState.status == .EXISTS ? .RETRY : .SESSION_EXPIRED
+    private static func responseForCurrentSession() -> UnauthorisedResponse {
+        let current = SessionStateCoordinator.snapshot { Utils.getLocalSessionState() }
+        if current.isStorageUnavailable {
+            return UnauthorisedResponse(status: .API_ERROR, error: SDKStorage.unavailableError)
+        }
+        return UnauthorisedResponse(status: current.value.status == .EXISTS ? .RETRY : .SESSION_EXPIRED)
     }
 
     internal static func runRefreshApplicationCallback<T>(_ body: () -> T) -> T {
@@ -386,7 +400,15 @@ public class SuperTokensURLProtocol: URLProtocol {
 
             if refreshGeneration != expectedGeneration {
                 DispatchQueue.global().async {
-                    callback(UnauthorisedResponse(status: statusAfterStaleResponse()))
+                    callback(responseForCurrentSession())
+                }
+                return
+            }
+
+            // Also covers items that can be read but not yet migrated: the refreshed tokens couldn't be saved.
+            if sessionSnapshot.isStorageUnavailable {
+                DispatchQueue.global().async {
+                    callback(UnauthorisedResponse(status: .API_ERROR, error: SDKStorage.unavailableError))
                 }
                 return
             }
@@ -460,13 +482,16 @@ public class SuperTokensURLProtocol: URLProtocol {
 
                     switch tokenUpdate {
                     case .staleGeneration:
-                        completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: statusAfterStaleResponse()))
+                        completeRefresh(expectedEpoch: currentRefreshEpoch, responseForCurrentSession())
                         return
                     case .outOfOrder:
-                        completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: statusAfterStaleResponse()))
+                        completeRefresh(expectedEpoch: currentRefreshEpoch, responseForCurrentSession())
                         return
                     case .failed:
                         completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: .API_ERROR, error: SuperTokensError.generalError(message: "Could not update session storage")))
+                        return
+                    case .storageUnavailable:
+                        completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: .API_ERROR, error: SDKStorage.unavailableError))
                         return
                     case .applied(let shouldFirePayloadUpdated, let committedGeneration):
                         if isIncomplete && httpResponse.statusCode < 300 {
@@ -515,8 +540,9 @@ public class SuperTokensURLProtocol: URLProtocol {
                             return
                         }
 
-                        if Utils.getLocalSessionState().status == .NOT_EXISTS {
-                            completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: .SESSION_EXPIRED))
+                        let current = responseForCurrentSession()
+                        guard current.status == .RETRY else {
+                            completeRefresh(expectedEpoch: currentRefreshEpoch, current)
                             return
                         }
 

@@ -57,6 +57,8 @@ internal enum SessionResponseUpdateResult {
     case staleGeneration
     case outOfOrder
     case failed(generation: UInt64)
+    /// The device is locked. The session is kept and still belongs to the same generation.
+    case storageUnavailable
     case applied(shouldFirePayloadUpdated: Bool, generation: UInt64)
 }
 
@@ -79,17 +81,20 @@ internal class SessionStateCoordinator {
         lastAppliedRefreshSequence = 0
     }
 
-    internal static func snapshot<T>(_ body: () -> T) -> (value: T, generation: UInt64) {
+    /// If `isStorageUnavailable` is true, a value missing from the snapshot may still be stored.
+    internal static func snapshot<T>(_ body: () -> T) -> (value: T, generation: UInt64, isStorageUnavailable: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        return (body(), generation)
+        let (value, isUnavailable) = SDKStorage.trackingAvailability(body)
+        return (value, generation, isUnavailable)
     }
 
-    internal static func requestSnapshot<T>(_ body: () -> T) -> (value: T, generation: UInt64, sequence: UInt64) {
+    internal static func requestSnapshot<T>(_ body: () -> T) -> (value: T, generation: UInt64, sequence: UInt64, isStorageUnavailable: Bool) {
         lock.lock()
         defer { lock.unlock() }
         nextRequestSequence &+= 1
-        return (body(), generation, nextRequestSequence)
+        let (value, isUnavailable) = SDKStorage.trackingAvailability(body)
+        return (value, generation, nextRequestSequence, isUnavailable)
     }
 
     internal static func sessionSnapshot() -> SessionSnapshot {
@@ -103,6 +108,12 @@ internal class SessionStateCoordinator {
                         frontToken: SDKStorage.get(SDKStorage.frontTokenKey),
                         antiCSRFToken: SDKStorage.get(SDKStorage.antiCSRFKey),
                         lastAccessTokenUpdate: SDKStorage.get(SDKStorage.genericKey(SuperTokensConstants.LAST_ACCESS_TOKEN_UPDATE)))
+    }
+
+    /// Nil while storage is unavailable, because listeners would take the missing values for a sign-out.
+    private static func readListenerSnapshot() -> SessionSnapshot? {
+        let (state, isUnavailable) = SDKStorage.trackingAvailability(readSessionSnapshot)
+        return isUnavailable ? nil : state
     }
 
     internal static func addListener(_ listener: @escaping (SessionSnapshot) -> Void) -> UUID {
@@ -161,10 +172,10 @@ internal class SessionStateCoordinator {
         // Keep the check and outer transaction atomic; release before callbacks.
         mutationDepth += 1
         startNewGeneration()
-        let success = body()
+        let success = SDKStorage.trackingAvailability(body).value
         mutationDepth -= 1
         let callbacks = Array(listeners.values)
-        let state = callbacks.isEmpty ? nil : readSessionSnapshot()
+        let state = callbacks.isEmpty ? nil : readListenerSnapshot()
         lock.unlock()
         if let state { callbacks.forEach { $0(state) } }
         return success
@@ -176,13 +187,18 @@ internal class SessionStateCoordinator {
             lock.unlock()
             return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
         }
-        startNewGeneration()
         mutationDepth += 1
-        let result = body()
+        let (result, isUnavailable) = SDKStorage.trackingAvailability(body)
         mutationDepth -= 1
+        if isUnavailable && !result.didMutateSession {
+            // The stored session is unchanged, so its requests in flight are still valid.
+            lock.unlock()
+            return result
+        }
+        startNewGeneration()
         let callbacks = Array(listeners.values)
         let committedGeneration = generation
-        let state = callbacks.isEmpty ? nil : readSessionSnapshot()
+        let state = callbacks.isEmpty ? nil : readListenerSnapshot()
         lock.unlock()
         if let state { callbacks.forEach { $0(state) } }
         if result.success && result.shouldFirePayloadUpdated {
@@ -209,13 +225,18 @@ internal class SessionStateCoordinator {
         }
 
         mutationDepth += 1
-        let result = isInOrder ? body() : overtakenRefresh!()
+        let (result, isUnavailable) = SDKStorage.trackingAvailability(isInOrder ? body : overtakenRefresh!)
         mutationDepth -= 1
         guard result.success else {
+            if isUnavailable && !result.clearsSession {
+                if result.didMutateSession { recordAppliedSequence(requestSequence, result) }
+                lock.unlock()
+                return .storageUnavailable
+            }
             startNewGeneration()
             let callbacks = Array(listeners.values)
             let committedGeneration = generation
-            let state = callbacks.isEmpty ? nil : readSessionSnapshot()
+            let state = callbacks.isEmpty ? nil : readListenerSnapshot()
             lock.unlock()
             if let state { callbacks.forEach { $0(state) } }
             return .failed(generation: committedGeneration)
@@ -225,19 +246,23 @@ internal class SessionStateCoordinator {
             if result.clearsSession || result.startsNewSession {
                 startNewGeneration()
             } else {
-                lastAppliedRequestSequence = max(lastAppliedRequestSequence, requestSequence)
-                if result.updatesRefreshToken {
-                    lastAppliedRefreshSequence = requestSequence
-                }
+                recordAppliedSequence(requestSequence, result)
             }
         }
 
         let callbacks = result.didMutateSession ? Array(listeners.values) : []
         let committedGeneration = generation
-        let state = callbacks.isEmpty ? nil : readSessionSnapshot()
+        let state = callbacks.isEmpty ? nil : readListenerSnapshot()
         lock.unlock()
         if let state { callbacks.forEach { $0(state) } }
         return .applied(shouldFirePayloadUpdated: result.shouldFirePayloadUpdated, generation: committedGeneration)
+    }
+
+    private static func recordAppliedSequence(_ requestSequence: UInt64, _ result: SessionTokenUpdateResult) {
+        lastAppliedRequestSequence = max(lastAppliedRequestSequence, requestSequence)
+        if result.updatesRefreshToken {
+            lastAppliedRefreshSequence = requestSequence
+        }
     }
 
     internal static func isCurrent(_ expectedGeneration: UInt64) -> Bool {
@@ -539,8 +564,6 @@ internal class Utils {
             }
         }
 
-        let startsNewSession = responseStartsNewSession(headerFields: headerFields, isRefreshResponse: isRefreshResponse)
-
         if let frontToken = headerFields[SuperTokensConstants.frontTokenHeaderKey],
            frontToken != "remove",
            !FrontToken.isWellFormed(frontToken) {
@@ -556,16 +579,35 @@ internal class Utils {
             return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: true)
         }
 
+        let tokenHeaders = [SuperTokensConstants.refreshTokenHeaderKey, SuperTokensConstants.accessTokenHeaderKey,
+                            SuperTokensConstants.frontTokenHeaderKey, SuperTokensConstants.antiCSRFHeaderKey]
+        if tokenHeaders.contains(where: { headerFields[$0] != nil }) && !SDKStorage.canUpdateSession() {
+            return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
+        }
+
+        let startsNewSession = responseStartsNewSession(headerFields: headerFields, isRefreshResponse: isRefreshResponse)
         var shouldFirePayloadUpdated = false
         var didMutateSession = false
+        var didUpdateRefreshToken = false
+
+        // The refresh token is saved first, so a session stays usable if only the later writes fail.
+        // A new session must not be left mixed with the tokens of the one it replaces.
+        func failedWrite() -> SessionTokenUpdateResult {
+            let clearsSession = startsNewSession && didMutateSession
+            if clearsSession {
+                SDKStorage.clearSessionStorage()
+            } else {
+                SDKStorage.clearAfterFailedWrite()
+            }
+            return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: didMutateSession, clearsSession: clearsSession, updatesRefreshToken: didUpdateRefreshToken)
+        }
+
         let refreshTokenFromHeaders = headerFields[SuperTokensConstants.refreshTokenHeaderKey]
         
         if let refreshToken = refreshTokenFromHeaders {
+            guard Utils.setToken(tokenType: .refresh, value: refreshToken) else { return failedWrite() }
             didMutateSession = true
-            guard Utils.setToken(tokenType: .refresh, value: refreshToken) else {
-                SDKStorage.clearSessionStorage()
-                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false)
-            }
+            didUpdateRefreshToken = true
         }
         
         if keepsAccessToken, refreshTokenFromHeaders?.isEmpty == false {
@@ -573,31 +615,22 @@ internal class Utils {
         }
 
         if let accessToken: String = headerFields[SuperTokensConstants.accessTokenHeaderKey] {
+            guard Utils.setToken(tokenType: .access, value: accessToken) else { return failedWrite() }
             didMutateSession = true
-            guard Utils.setToken(tokenType: .access, value: accessToken) else {
-                SDKStorage.clearSessionStorage()
-                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false)
-            }
         }
         
         if let frontToken: String = headerFields[SuperTokensConstants.frontTokenHeaderKey] {
-            didMutateSession = true
             let result = FrontToken.setItemWithoutFiringEvent(frontToken: frontToken)
-            guard result.success else {
-                SDKStorage.clearSessionStorage()
-                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false)
-            }
+            guard result.success else { return failedWrite() }
+            didMutateSession = true
             shouldFirePayloadUpdated = result.shouldFirePayloadUpdated
         }
         
         if let antiCSRF: String = headerFields[SuperTokensConstants.antiCSRFHeaderKey] {
-            didMutateSession = true
             let localSessionState = Utils.getLocalSessionState()
             
-            guard AntiCSRF.setToken(antiCSRFToken: antiCSRF, associatedAccessTokenUpdate: localSessionState.lastAccessTokenUpdate) else {
-                SDKStorage.clearSessionStorage()
-                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false)
-            }
+            guard AntiCSRF.setToken(antiCSRFToken: antiCSRF, associatedAccessTokenUpdate: localSessionState.lastAccessTokenUpdate) else { return failedWrite() }
+            didMutateSession = true
         }
 
         return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: shouldFirePayloadUpdated, didMutateSession: didMutateSession, clearsSession: false, startsNewSession: startsNewSession, updatesRefreshToken: isRefreshResponse || refreshTokenFromHeaders != nil)

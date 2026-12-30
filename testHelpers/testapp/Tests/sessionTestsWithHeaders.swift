@@ -20,6 +20,29 @@ import XCTest
  - User passed config should be sent as well
  */
 
+private final class WriteLockedStorage: TokenStorage {
+    private var values: [String: String] = [:]
+    var rejectsWrites = false
+    private(set) var isTemporarilyUnavailable = false
+
+    func get(_ name: String) -> String? {
+        isTemporarilyUnavailable = false
+        return values[name]
+    }
+
+    func set(_ name: String, value: String) -> Bool {
+        isTemporarilyUnavailable = rejectsWrites
+        if !rejectsWrites { values[name] = value }
+        return !rejectsWrites
+    }
+
+    func remove(_ name: String) -> Bool {
+        isTemporarilyUnavailable = false
+        values.removeValue(forKey: name)
+        return true
+    }
+}
+
 class sessionTestsWithHeaders: XCTestCase {
     let fakeGetApi = "https://www.google.com"
     let refreshCustomHeader = "\(testAPIBase)/refreshHeader"
@@ -1297,4 +1320,40 @@ class sessionTestsWithHeaders: XCTestCase {
 //
 //        XCTAssertTrue(failureMessage == nil, failureMessage ?? "")
 //    }
+
+    // The backend keeps accepting the previous refresh token until one of the tokens that replaced it is used.
+    func testSessionSurvivesARefreshWhoseTokensCouldNotBeSaved() throws {
+        TestUtils.startST(validity: 3)
+        var events: [EventType] = []
+        try SuperTokens.initialize(apiDomain: testAPIBase, tokenTransferMethod: .header, eventHandler: { events.append($0) })
+        let storage = WriteLockedStorage()
+        SDKStorage.setTokenStorageForTests(storage)
+
+        func status(_ request: URLRequest) -> Int? {
+            let finished = expectation(description: "response")
+            var status: Int?
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                status = (response as? HTTPURLResponse)?.statusCode
+                finished.fulfill()
+            }.resume()
+            wait(for: [finished], timeout: 10)
+            return status
+        }
+
+        XCTAssertEqual(status(TestUtils.getLoginRequest()), 200)
+        let before = SuperTokens.getSessionSnapshot()
+        XCTAssertNotNil(before.refreshToken)
+
+        storage.rejectsWrites = true
+        XCTAssertThrowsError(try SuperTokens.attemptRefreshingSession())
+        XCTAssertEqual(TestUtils.getRefreshTokenCounter(), 1)
+        XCTAssertEqual(SuperTokens.getSessionSnapshot(), before)
+        XCTAssertEqual(events, [.SESSION_CREATED])
+
+        storage.rejectsWrites = false
+        XCTAssertTrue(try SuperTokens.attemptRefreshingSession())
+        XCTAssertEqual(TestUtils.getRefreshTokenCounter(), 2)
+        XCTAssertNotEqual(SuperTokens.getRefreshToken(), before.refreshToken)
+        XCTAssertEqual(status(URLRequest(url: URL(string: "\(testAPIBase)/")!)), 200)
+    }
 }
