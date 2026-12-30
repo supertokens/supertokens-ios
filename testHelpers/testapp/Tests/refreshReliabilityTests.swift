@@ -262,24 +262,134 @@ final class RefreshReliabilityTests: XCTestCase {
 
     // MARK: Incomplete responses
 
-    func testIncompleteHeaderRefreshIsRejectedWithoutChangingSession() throws {
-        for missing in [["st-refresh-token"], ["st-access-token"], ["front-token"], ["st-access-token", "st-refresh-token", "front-token"]] {
+    /// Fails unless the stored refresh token is the one sent by the next refresh, which then succeeds.
+    private func assertNextRefreshSends(_ refreshToken: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let next = try beginRefresh()
+        XCTAssertEqual(next.call.request.value(forHTTPHeaderField: "Authorization"), "Bearer \(refreshToken)", file: file, line: line)
+        next.call.respond(200, rotation("next"))
+        assertRefreshed(next.outcome, file: file, line: line)
+        assertStored(access: "access-next", refresh: "refresh-next", front: front("next"), file: file, line: line)
+    }
+
+    func testHeaderRefreshWithoutNewRefreshTokenChangesNothing() throws {
+        for headers in [accessOnly("1"), ["st-access-token": "access-1"], [:]] {
             try start()
             installHeaderSession()
             let before = SuperTokens.getSessionSnapshot()
             let refresh = try beginRefresh()
-            refresh.call.respond(200, rotation("1").filter { !missing.contains($0.key) })
+            refresh.call.respond(200, headers)
 
             assertRefreshFailed(refresh.outcome)
-            XCTAssertEqual(SuperTokens.getSessionSnapshot(), before, "missing \(missing)")
-            XCTAssertEqual(events, [], "missing \(missing)")
-            XCTAssertEqual(postHooks, 0, "missing \(missing)")
+            XCTAssertEqual(SuperTokens.getSessionSnapshot(), before, "\(headers)")
+            XCTAssertEqual(events, [], "\(headers)")
+            XCTAssertEqual(postHooks, 0, "\(headers)")
+            try assertNextRefreshSends("refresh-0")
+        }
+    }
 
-            let retry = try beginRefresh()
-            XCTAssertEqual(retry.call.request.value(forHTTPHeaderField: "Authorization"), "Bearer refresh-0")
-            retry.call.respond(200, rotation("2"))
-            assertRefreshed(retry.outcome)
-            assertStored(access: "access-2", refresh: "refresh-2", front: front("2"))
+    private var incompleteRotations: [(headers: [String: String], access: String)] {
+        [
+            (["st-refresh-token": "refresh-1"], "access-0"),
+            (["st-refresh-token": "refresh-1", "front-token": front("1")], "access-0"),
+            (["st-refresh-token": "refresh-1", "st-access-token": "access-1"], "access-1"),
+            (["st-refresh-token": "refresh-1", "st-access-token": "access-1", "front-token": "malformed"], "access-1")
+        ]
+    }
+
+    func testIncompleteHeaderRefreshKeepsNewRefreshTokenButFails() throws {
+        for status in [200, 500] {
+            for (headers, access) in incompleteRotations {
+                try start()
+                installHeaderSession()
+                let generation = SuperTokens.getSessionSnapshot().generation
+                let refresh = try beginRefresh()
+                refresh.call.respond(status, headers)
+
+                assertRefreshFailed(refresh.outcome)
+                assertStored(access: access, refresh: "refresh-1", front: front("0"))
+                XCTAssertEqual(SuperTokens.getSessionSnapshot().generation, generation, "\(status) \(headers)")
+                XCTAssertEqual(events, [], "\(status) \(headers)")
+                XCTAssertEqual(postHooks, 0, "\(status) \(headers)")
+                try assertNextRefreshSends("refresh-1")
+            }
+        }
+    }
+
+    func testDirectIncompleteHeaderRefreshKeepsNewRefreshToken() throws {
+        for (headers, access) in incompleteRotations {
+            try start()
+            installHeaderSession()
+            try beginRequest(refreshPath, bearer: "refresh-0").respond(200, headers)
+
+            assertStored(access: access, refresh: "refresh-1", front: front("0"))
+            XCTAssertEqual(events, [])
+            try assertNextRefreshSends("refresh-1")
+        }
+    }
+
+    func testOvertakenIncompleteRefreshKeepsLaterAccessToken() throws {
+        for (headers, _) in incompleteRotations {
+            try start()
+            installHeaderSession()
+            let refresh = try beginRefresh()
+            try beginRequest().respond(200, accessOnly("updated"))
+            refresh.call.respond(200, headers)
+
+            assertRefreshFailed(refresh.outcome)
+            assertStored(access: "access-updated", refresh: "refresh-1", front: front("updated"))
+            XCTAssertEqual(events, [.ACCESS_TOKEN_PAYLOAD_UPDATED])
+        }
+    }
+
+    func testOlderRefreshCannotReplaceRefreshTokenFromIncompleteResponse() throws {
+        for older in [rotation("older"), ["st-refresh-token": "refresh-older"], ["st-refresh-token": "refresh-older", "front-token": front("older", user: "other")]] {
+            try start()
+            installHeaderSession()
+            let refresh = try beginRefresh()
+            try beginRequest(refreshPath, bearer: "refresh-0").respond(200, ["st-refresh-token": "refresh-1"])
+            refresh.call.respond(200, older)
+            wait(for: [refresh.outcome.finished], timeout: 3)
+
+            assertStored(access: "access-0", refresh: "refresh-1", front: front("0"))
+        }
+    }
+
+    func testIncompleteRefreshIsIgnoredAfterSessionIsReplacedOrCleared() throws {
+        for (headers, _) in incompleteRotations {
+            for replace in [true, false] {
+                try start()
+                installHeaderSession()
+                let refresh = try beginRefresh()
+                if replace {
+                    XCTAssertTrue(SuperTokens.installSession(accessToken: "access-new", refreshToken: "refresh-new", frontToken: front("new", user: "other")))
+                } else {
+                    XCTAssertTrue(SuperTokens.clearSessionLocally())
+                }
+                let expected = SuperTokens.getSessionSnapshot()
+                let expectedEvents = events
+                refresh.call.respond(200, headers)
+                wait(for: [refresh.outcome.finished], timeout: 3)
+
+                XCTAssertEqual(SuperTokens.getSessionSnapshot(), expected)
+                XCTAssertEqual(events, expectedEvents)
+            }
+        }
+    }
+
+    func testSessionEndClearsSessionDespiteNewRefreshToken() throws {
+        for (status, headers, event) in [
+            (401, ["st-refresh-token": "refresh-1", "st-access-token": "access-1"], EventType.UNAUTHORISED),
+            (401, ["st-refresh-token": "refresh-1", "front-token": "remove"], .UNAUTHORISED),
+            (200, ["st-refresh-token": "refresh-1", "front-token": "remove"], .SIGN_OUT)
+        ] {
+            try start()
+            installHeaderSession()
+            let refresh = try beginRefresh()
+            refresh.call.respond(status, headers)
+            wait(for: [refresh.outcome.finished], timeout: 3)
+
+            assertStored(access: nil, refresh: nil, front: nil)
+            XCTAssertEqual(events, [event])
         }
     }
 

@@ -507,22 +507,37 @@ internal class Utils {
         let frontToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey)
 
         if frontToken == "remove" { return false }
+        let hasFrontToken = frontToken.map(FrontToken.isWellFormed) ?? false
         guard let refreshToken else {
             // A front token alone means that the session moved to cookies. Errors normally carry no tokens.
-            return !accessToken.isEmpty || (frontToken == nil && httpResponse.statusCode < 300)
+            return !accessToken.isEmpty || (!hasFrontToken && httpResponse.statusCode < 300)
         }
         // An empty refresh token is how the backend clears it when moving the session to cookies.
-        return frontToken == nil || (accessToken.isEmpty && !refreshToken.isEmpty)
+        return !hasFrontToken || (accessToken.isEmpty && !refreshToken.isEmpty)
     }
 
     /// `keepsAccessToken` stores only the refresh token when the response carries one. The stored access and
     /// front tokens then stay paired with each other, and the backend accepts them alongside the new refresh token.
-    internal static func saveTokenFromHeadersWithoutFiringEvent(httpResponse: HTTPURLResponse, isRefreshResponse: Bool = false, keepsAccessToken: Bool = false) -> SessionTokenUpdateResult {
+    ///
+    /// `isIncompleteRefresh` stores nothing unless there is a new refresh token, which is kept because the backend may
+    /// already have retired the old one. The front token is left alone so that the next expiry check refreshes again.
+    internal static func saveTokenFromHeadersWithoutFiringEvent(httpResponse: HTTPURLResponse, isRefreshResponse: Bool = false, keepsAccessToken: Bool = false, isIncompleteRefresh: Bool = false) -> SessionTokenUpdateResult {
         guard var headerFields: [String: String] = httpResponse.allHeaderFields as? [String: String] else {
             return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
         }
 
         headerFields.lowerCaseKeys()
+
+        if isIncompleteRefresh {
+            guard headerFields[SuperTokensConstants.refreshTokenHeaderKey]?.isEmpty == false,
+                  httpResponse.statusCode != SuperTokens.config!.sessionExpiredStatusCode else {
+                return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
+            }
+            headerFields[SuperTokensConstants.frontTokenHeaderKey] = nil
+            if headerFields[SuperTokensConstants.accessTokenHeaderKey]?.isEmpty == true {
+                headerFields[SuperTokensConstants.accessTokenHeaderKey] = nil
+            }
+        }
 
         let startsNewSession = responseStartsNewSession(headerFields: headerFields, isRefreshResponse: isRefreshResponse)
 
