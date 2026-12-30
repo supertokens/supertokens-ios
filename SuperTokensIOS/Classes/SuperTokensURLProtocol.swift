@@ -117,6 +117,7 @@ public class SuperTokensURLProtocol: URLProtocol {
         var mutableRequest = (self.request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
         var didAddAuthorizationHeader = false
         var didAddAntiCSRFHeader = false
+        var carriesRefreshToken = false
         let requestExecutor = networkRequestExecutor ?? SuperTokensURLProtocol.networkRequestExecutor
         
         // When this function is called for retrying we cannot use the global request
@@ -149,6 +150,7 @@ public class SuperTokensURLProtocol: URLProtocol {
             let hadAuthorizationHeader = mutableRequest.value(forHTTPHeaderField: "Authorization") != nil
             Utils.setAuthorizationHeaderIfRequired(mutableRequest: mutableRequest)
             didAddAuthorizationHeader = !hadAuthorizationHeader && mutableRequest.value(forHTTPHeaderField: "Authorization") != nil
+            carriesRefreshToken = Utils.carriesRefreshToken(Utils.getTokenForHeaderAuth(tokenType: .refresh), request: mutableRequest as URLRequest)
             return localSessionState
         }
 
@@ -170,6 +172,7 @@ public class SuperTokensURLProtocol: URLProtocol {
         let apiRequest = mutableRequest.copy() as! URLRequest
         let isRefreshRequest = apiRequest.url?.absoluteString == SuperTokens.refreshTokenUrl
         let isSignOutRequest = apiRequest.url?.absoluteString == SuperTokens.signOutUrl
+        let isHeaderRefresh = isRefreshRequest && carriesRefreshToken
         
         // A custom URLSession bypasses this protocol and avoids an interception loop.
         requestExecutor(apiRequest, {
@@ -177,7 +180,7 @@ public class SuperTokensURLProtocol: URLProtocol {
             
             if let httpResponse: HTTPURLResponse = response as? HTTPURLResponse {
                 let saveTokens = { (keepsAccessToken: Bool) -> SessionTokenUpdateResult in
-                    if isRefreshRequest && Utils.isIncompleteRefresh(request: apiRequest, httpResponse: httpResponse) {
+                    if isHeaderRefresh && Utils.isIncompleteRefresh(httpResponse: httpResponse) {
                         return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
                     }
                     return Utils.saveTokenFromHeadersWithoutFiringEvent(httpResponse: httpResponse, isRefreshResponse: isRefreshRequest, keepsAccessToken: keepsAccessToken)
@@ -358,9 +361,9 @@ public class SuperTokensURLProtocol: URLProtocol {
         }
 
         refreshStateQueue.async {
-            let sessionSnapshot = SessionStateCoordinator.requestSnapshot { () -> (state: LocalSessionState, request: URLRequest?) in
+            let sessionSnapshot = SessionStateCoordinator.requestSnapshot { () -> (state: LocalSessionState, request: URLRequest?, refreshToken: String?) in
                 let state = Utils.getLocalSessionState()
-                guard state.status == .EXISTS else { return (state, nil) }
+                guard state.status == .EXISTS else { return (state, nil, nil) }
 
                 let refreshUrl = URL(string: SuperTokens.refreshTokenUrl)!
                 var request = URLRequest(url: refreshUrl)
@@ -377,7 +380,7 @@ public class SuperTokensURLProtocol: URLProtocol {
 
                 let mutableRequest = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
                 Utils.setAuthorizationHeaderIfRequired(mutableRequest: mutableRequest, addRefreshToken: true)
-                return (state, mutableRequest.copy() as? URLRequest)
+                return (state, mutableRequest.copy() as? URLRequest, Utils.getTokenForHeaderAuth(tokenType: .refresh))
             }
             let postLockLocalSessionState = sessionSnapshot.value.state
             let refreshGeneration = sessionSnapshot.generation
@@ -428,6 +431,7 @@ public class SuperTokensURLProtocol: URLProtocol {
                 let refreshRequest = runRefreshApplicationCallback {
                     SuperTokens.config!.preAPIHook(.REFRESH_SESSION, initialRefreshRequest)
                 }
+                let isHeaderRefresh = Utils.carriesRefreshToken(sessionSnapshot.value.refreshToken, request: refreshRequest)
 
                 requestExecutor(refreshRequest, { _, response, error in
                     guard let httpResponse = response as? HTTPURLResponse else {
@@ -436,7 +440,7 @@ public class SuperTokensURLProtocol: URLProtocol {
                     }
 
                     let isUnauthorised = httpResponse.statusCode == SuperTokens.config!.sessionExpiredStatusCode
-                    let isIncomplete = Utils.isIncompleteRefresh(request: refreshRequest, httpResponse: httpResponse)
+                    let isIncomplete = isHeaderRefresh && Utils.isIncompleteRefresh(httpResponse: httpResponse)
                     let saveTokens = { (keepsAccessToken: Bool) -> SessionTokenUpdateResult in
                         let result = isIncomplete
                             ? SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)

@@ -492,22 +492,27 @@ internal class Utils {
         }.success
     }
 
-    /// A refresh sent with a header refresh token must return the whole token set. Storing part of it is
-    /// unsafe: using the new access token makes the backend treat the old refresh token as stolen.
-    /// Cookie sessions send no refresh token header, and a session being moved to cookies gets empty ones.
-    internal static func isIncompleteRefresh(request: URLRequest, httpResponse: HTTPURLResponse) -> Bool {
-        guard request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true,
-              httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey) != "remove" else {
-            return false
-        }
+    /// Whether the backend received `refreshToken`, the stored one read when the request was built. The app can set
+    /// its own Authorization header, so the presence of a Bearer token doesn't make this a header session.
+    internal static func carriesRefreshToken(_ refreshToken: String?, request: URLRequest) -> Bool {
+        guard let refreshToken else { return false }
+        return request.value(forHTTPHeaderField: "Authorization") == "Bearer \(refreshToken)"
+    }
 
-        let required = [SuperTokensConstants.accessTokenHeaderKey, SuperTokensConstants.refreshTokenHeaderKey, SuperTokensConstants.frontTokenHeaderKey]
-        let present = required.filter { httpResponse.value(forHTTPHeaderField: $0) != nil }
-        if present.isEmpty {
-            // Errors normally carry no tokens; only a success without them is incomplete.
-            return httpResponse.statusCode < 300
+    /// Whether the response to a refresh that carried the stored refresh token lacks tokens it needs. Storing the new
+    /// access token without its refresh token is unsafe: using it makes the backend treat the old refresh token as stolen.
+    internal static func isIncompleteRefresh(httpResponse: HTTPURLResponse) -> Bool {
+        let accessToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.accessTokenHeaderKey) ?? ""
+        let refreshToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.refreshTokenHeaderKey)
+        let frontToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey)
+
+        if frontToken == "remove" { return false }
+        guard let refreshToken else {
+            // A front token alone means that the session moved to cookies. Errors normally carry no tokens.
+            return !accessToken.isEmpty || (frontToken == nil && httpResponse.statusCode < 300)
         }
-        return present.count < required.count
+        // An empty refresh token is how the backend clears it when moving the session to cookies.
+        return frontToken == nil || (accessToken.isEmpty && !refreshToken.isEmpty)
     }
 
     /// `keepsAccessToken` stores only the refresh token when the response carries one. The stored access and

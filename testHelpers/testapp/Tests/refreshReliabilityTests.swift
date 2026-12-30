@@ -122,8 +122,18 @@ final class RefreshReliabilityTests: XCTestCase {
         return (outcome, try transport.next(refreshPath))
     }
 
-    private func beginRequest(_ path: String = "/protected") throws -> HeldTransport.Call {
-        SuperTokensURLProtocol(request: URLRequest(url: URL(string: "https://api.example.com\(path)")!), cachedResponse: nil, client: nil).makeRequest()
+    private func addAppBearerTokenInPreAPIHook() {
+        SuperTokens.config!.preAPIHook = { _, request in
+            var request = request
+            request.setValue("Bearer gateway", forHTTPHeaderField: "Authorization")
+            return request
+        }
+    }
+
+    private func beginRequest(_ path: String = "/protected", bearer: String? = nil) throws -> HeldTransport.Call {
+        var request = URLRequest(url: URL(string: "https://api.example.com\(path)")!)
+        if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        SuperTokensURLProtocol(request: request, cachedResponse: nil, client: nil).makeRequest()
         return try transport.next(path)
     }
 
@@ -288,6 +298,40 @@ final class RefreshReliabilityTests: XCTestCase {
         }
     }
 
+    func testCookieRefreshSucceedsWhenAppSuppliesItsOwnBearerToken() throws {
+        for headers in [["front-token": front("1")], accessOnly("1"), [:]] {
+            try start(.cookie)
+            installCookieSession()
+            addAppBearerTokenInPreAPIHook()
+            let refresh = try beginRefresh()
+            XCTAssertEqual(refresh.call.request.value(forHTTPHeaderField: "Authorization"), "Bearer gateway")
+            refresh.call.respond(200, headers)
+
+            assertRefreshed(refresh.outcome)
+            assertStored(access: headers["st-access-token"], refresh: nil, front: headers["front-token"] ?? front("0"))
+            XCTAssertEqual(events.last, .REFRESH_SESSION)
+        }
+    }
+
+    func testDirectCookieRefreshIsSavedWhenAppSuppliesItsOwnBearerToken() throws {
+        try start(.cookie)
+        installCookieSession()
+        try beginRequest(refreshPath, bearer: "gateway").respond(200, accessOnly("1"))
+
+        assertStored(access: "access-1", refresh: nil, front: front("1"))
+    }
+
+    func testDirectHeaderRefreshMissingItsRefreshTokenIsNotSaved() throws {
+        try start()
+        installHeaderSession()
+        let before = SuperTokens.getSessionSnapshot()
+        try beginRequest(refreshPath, bearer: "refresh-0").respond(200, accessOnly("1"))
+        XCTAssertEqual(SuperTokens.getSessionSnapshot(), before)
+
+        try beginRequest(refreshPath, bearer: "refresh-0").respond(200, rotation("2"))
+        assertStored(access: "access-2", refresh: "refresh-2", front: front("2"))
+    }
+
     // The backend answers 200 without any tokens after clearing duplicate cookies from an older cookie domain.
     func testCookieRefreshWithoutAnyTokensDoesNotReportSignOut() throws {
         try start(.cookie)
@@ -301,15 +345,23 @@ final class RefreshReliabilityTests: XCTestCase {
         XCTAssertEqual(events, [.REFRESH_SESSION])
     }
 
-    // The backend blanks the header tokens when it moves a session to cookies.
+    // The backend blanks the header tokens when it moves a session to cookies, and then sets the access token
+    // again if exposeAccessTokenToFrontendInCookieBasedAuth is enabled. Proxies may drop the blank headers.
     func testRefreshCanMoveHeaderSessionToCookies() throws {
-        try start(.cookie)
-        installHeaderSession()
-        let refresh = try beginRefresh()
-        refresh.call.respond(200, ["st-access-token": "", "st-refresh-token": "", "front-token": front("1")])
+        let cases: [(headers: [String: String], access: String?, refresh: String?)] = [
+            (["st-access-token": "", "st-refresh-token": ""], nil, nil),
+            (["st-access-token": "access-1", "st-refresh-token": ""], "access-1", nil),
+            ([:], "access-0", "refresh-0")
+        ]
+        for (headers, access, refreshToken) in cases {
+            try start(.cookie)
+            installHeaderSession()
+            let refresh = try beginRefresh()
+            refresh.call.respond(200, headers.merging(["front-token": front("1")]) { $1 })
 
-        assertRefreshed(refresh.outcome)
-        assertStored(access: nil, refresh: nil, front: front("1"))
+            assertRefreshed(refresh.outcome)
+            assertStored(access: access, refresh: refreshToken, front: front("1"))
+        }
     }
 
     // MARK: Failed refreshes
