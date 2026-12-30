@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixes
+
+- A successful refresh response is no longer discarded when a later request updates the access token first. The new refresh token is always saved, and the more recent access token and payload are kept.
+- A refresh response for a header-based session that is missing any of its tokens is now reported as an error, leaving the stored session unchanged so that the refresh can be retried. Previously part of the response was stored and the refresh was reported as successful.
+- A failed refresh no longer fires `SIGN_OUT` or `UNAUTHORISED` unless the session was actually removed, for example on a 5xx response.
+
 ## [0.5.4] - 2026-08-11
 
 ### Fixes

@@ -1,0 +1,368 @@
+import XCTest
+@testable import SuperTokensIOS
+
+private final class ReliabilityStorage: TokenStorage {
+    private var values: [String: String] = [:]
+    func get(_ name: String) -> String? { values[name] }
+    func set(_ name: String, value: String) -> Bool { values[name] = value; return true }
+    func remove(_ name: String) -> Bool { values.removeValue(forKey: name); return true }
+}
+
+/// Holds every request the SDK sends until the test answers it, so response order is explicit.
+private final class HeldTransport {
+    struct Call {
+        let request: URLRequest
+        let completion: SuperTokensURLProtocol.NetworkCompletion
+
+        func respond(_ status: Int = 200, _ headers: [String: String] = [:]) {
+            completion(Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers), nil)
+        }
+
+        func fail(_ code: URLError.Code) { completion(nil, nil, URLError(code)) }
+    }
+
+    private let condition = NSCondition()
+    private var pending: [Call] = []
+    private var counts: [String: Int] = [:]
+
+    func execute(_ request: URLRequest, _ completion: @escaping SuperTokensURLProtocol.NetworkCompletion) {
+        condition.lock()
+        pending.append(Call(request: request, completion: completion))
+        counts[request.url!.path, default: 0] += 1
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func next(_ path: String, file: StaticString = #filePath, line: UInt = #line) throws -> Call {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(3)
+        while true {
+            if let index = pending.firstIndex(where: { $0.request.url?.path == path }) { return pending.remove(at: index) }
+            guard condition.wait(until: deadline) else {
+                XCTFail("No request to \(path)", file: file, line: line)
+                throw URLError(.timedOut)
+            }
+        }
+    }
+
+    func count(_ path: String) -> Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return counts[path] ?? 0
+    }
+}
+
+final class RefreshReliabilityTests: XCTestCase {
+    private let refreshPath = "/auth/session/refresh"
+    private var transport: HeldTransport!
+    private let eventsLock = NSLock()
+    private var recorded: [EventType] = []
+    private var postHooks = 0
+
+    private var events: [EventType] {
+        eventsLock.lock()
+        defer { eventsLock.unlock() }
+        return recorded
+    }
+
+    private func start(_ method: SuperTokensTokenTransferMethod = .header) throws {
+        SuperTokens.resetForTests()
+        transport = HeldTransport()
+        recorded = []
+        postHooks = 0
+        try SuperTokens.initialize(apiDomain: "https://api.example.com", tokenTransferMethod: method, eventHandler: { event in
+            self.eventsLock.lock()
+            self.recorded.append(event)
+            self.eventsLock.unlock()
+        }, postAPIHook: { _, _, _ in self.postHooks += 1 })
+        SDKStorage.setTokenStorageForTests(ReliabilityStorage())
+        SuperTokensURLProtocol.networkRequestExecutor = transport.execute
+    }
+
+    override func tearDown() {
+        SuperTokens.resetForTests()
+        super.tearDown()
+    }
+
+    private func front(_ payload: String, user: String = "user") -> String {
+        try! JSONSerialization.data(withJSONObject: ["uid": user, "ate": 9_999_999_999_999, "up": ["value": payload]], options: .sortedKeys).base64EncodedString()
+    }
+
+    private func installHeaderSession() {
+        XCTAssertTrue(SuperTokens.installSession(accessToken: "access-0", refreshToken: "refresh-0", frontToken: front("0")))
+    }
+
+    /// Cookie sessions keep their tokens in the cookie jar; only the front and anti-CSRF tokens reach SDK storage.
+    private func installCookieSession() {
+        let response = HTTPURLResponse(url: URL(string: "https://api.example.com/login")!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["front-token": front("0"), "anti-csrf": "csrf-0"])!
+        XCTAssertTrue(Utils.saveTokenFromHeaders(httpResponse: response))
+    }
+
+    private func rotation(_ id: String) -> [String: String] {
+        ["st-access-token": "access-\(id)", "st-refresh-token": "refresh-\(id)", "front-token": front(id)]
+    }
+
+    private func accessOnly(_ id: String) -> [String: String] {
+        ["st-access-token": "access-\(id)", "front-token": front(id)]
+    }
+
+    private final class Refresh {
+        let finished = XCTestExpectation(description: "refresh finished")
+        var result: Result<Bool, Error>?
+    }
+
+    private func beginRefresh() throws -> (outcome: Refresh, call: HeldTransport.Call) {
+        let outcome = Refresh()
+        DispatchQueue.global().async {
+            outcome.result = Result { try SuperTokens.attemptRefreshingSession() }
+            outcome.finished.fulfill()
+        }
+        return (outcome, try transport.next(refreshPath))
+    }
+
+    private func beginRequest(_ path: String = "/protected") throws -> HeldTransport.Call {
+        SuperTokensURLProtocol(request: URLRequest(url: URL(string: "https://api.example.com\(path)")!), cachedResponse: nil, client: nil).makeRequest()
+        return try transport.next(path)
+    }
+
+    private func assertRefreshed(_ outcome: Refresh, file: StaticString = #filePath, line: UInt = #line) {
+        wait(for: [outcome.finished], timeout: 3)
+        guard case .success(true) = outcome.result else {
+            return XCTFail("Expected a successful refresh, got \(String(describing: outcome.result))", file: file, line: line)
+        }
+    }
+
+    private func assertRefreshFailed(_ outcome: Refresh, file: StaticString = #filePath, line: UInt = #line) {
+        wait(for: [outcome.finished], timeout: 3)
+        guard case .failure = outcome.result else {
+            return XCTFail("Expected a refresh error, got \(String(describing: outcome.result))", file: file, line: line)
+        }
+    }
+
+    private func assertStored(access: String?, refresh: String?, front: String?, file: StaticString = #filePath, line: UInt = #line) {
+        let snapshot = SuperTokens.getSessionSnapshot()
+        XCTAssertEqual(snapshot.accessToken, access, file: file, line: line)
+        XCTAssertEqual(snapshot.refreshToken, refresh, file: file, line: line)
+        XCTAssertEqual(snapshot.frontToken, front, file: file, line: line)
+    }
+
+    // MARK: Overlapping responses
+
+    func testRefreshOvertakenByAccessOnlyResponseStillSavesRefreshToken() throws {
+        try start()
+        installHeaderSession()
+        let generation = SuperTokens.getSessionSnapshot().generation
+        let refresh = try beginRefresh()
+        try beginRequest().respond(200, accessOnly("updated"))
+        refresh.call.respond(200, rotation("1"))
+
+        assertRefreshed(refresh.outcome)
+        assertStored(access: "access-updated", refresh: "refresh-1", front: front("updated"))
+        XCTAssertEqual(SuperTokens.getSessionSnapshot().generation, generation)
+        XCTAssertEqual(events, [.ACCESS_TOKEN_PAYLOAD_UPDATED, .REFRESH_SESSION])
+
+        let next = try beginRefresh()
+        XCTAssertEqual(next.call.request.value(forHTTPHeaderField: "Authorization"), "Bearer refresh-1")
+        next.call.respond(200, rotation("2"))
+        assertRefreshed(next.outcome)
+        assertStored(access: "access-2", refresh: "refresh-2", front: front("2"))
+    }
+
+    func testAccessOnlyResponseFinishingAfterRefreshKeepsNewRefreshToken() throws {
+        try start()
+        installHeaderSession()
+        let refresh = try beginRefresh()
+        let request = try beginRequest()
+        refresh.call.respond(200, rotation("1"))
+        assertRefreshed(refresh.outcome)
+        request.respond(200, accessOnly("updated"))
+
+        assertStored(access: "access-updated", refresh: "refresh-1", front: front("updated"))
+    }
+
+    func testAccessOnlyResponseFromBeforeRefreshCannotReplaceRefreshedTokens() throws {
+        try start()
+        installHeaderSession()
+        let request = try beginRequest()
+        let refresh = try beginRefresh()
+        refresh.call.respond(200, rotation("1"))
+        assertRefreshed(refresh.outcome)
+        request.respond(200, accessOnly("older"))
+
+        assertStored(access: "access-1", refresh: "refresh-1", front: front("1"))
+    }
+
+    func testOlderRefreshCannotReplaceNewerRefreshToken() throws {
+        try start()
+        installHeaderSession()
+        let older = try beginRefresh()
+        try beginRequest(refreshPath).respond(200, rotation("2"))
+        older.call.respond(200, rotation("1"))
+
+        assertRefreshed(older.outcome)
+        assertStored(access: "access-2", refresh: "refresh-2", front: front("2"))
+    }
+
+    func testOvertakenCookieRefreshKeepsFrontAndAntiCSRFTokensPairedWithItsCookies() throws {
+        try start(.cookie)
+        installCookieSession()
+        let refresh = try beginRefresh()
+        try beginRequest().respond(200, ["front-token": front("updated")])
+        refresh.call.respond(200, ["front-token": front("1"), "anti-csrf": "csrf-1"])
+
+        assertRefreshed(refresh.outcome)
+        assertStored(access: nil, refresh: nil, front: front("1"))
+        XCTAssertEqual(SuperTokens.getAntiCSRF(), "csrf-1")
+    }
+
+    func testOvertakenRefreshIsIgnoredAfterSessionIsReplacedOrCleared() throws {
+        for replace in [true, false] {
+            try start()
+            installHeaderSession()
+            let refresh = try beginRefresh()
+            try beginRequest().respond(200, accessOnly("updated"))
+            if replace {
+                XCTAssertTrue(SuperTokens.installSession(accessToken: "access-new", refreshToken: "refresh-new", frontToken: front("new", user: "other")))
+            } else {
+                XCTAssertTrue(SuperTokens.clearSessionLocally())
+            }
+            let expected = SuperTokens.getSessionSnapshot()
+            let expectedEvents = events
+            refresh.call.respond(200, rotation("1"))
+            wait(for: [refresh.outcome.finished], timeout: 3)
+
+            XCTAssertEqual(SuperTokens.getSessionSnapshot(), expected)
+            XCTAssertEqual(events, expectedEvents)
+        }
+    }
+
+    func testRejectedRefreshClearsSessionEvenWhenOvertaken() throws {
+        try start()
+        installHeaderSession()
+        let refresh = try beginRefresh()
+        try beginRequest().respond(200, accessOnly("updated"))
+        refresh.call.respond(401, ["front-token": "remove"])
+        wait(for: [refresh.outcome.finished], timeout: 3)
+
+        assertStored(access: nil, refresh: nil, front: nil)
+        XCTAssertEqual(events, [.ACCESS_TOKEN_PAYLOAD_UPDATED, .UNAUTHORISED])
+    }
+
+    // MARK: Incomplete responses
+
+    func testIncompleteHeaderRefreshIsRejectedWithoutChangingSession() throws {
+        for missing in [["st-refresh-token"], ["st-access-token"], ["front-token"], ["st-access-token", "st-refresh-token", "front-token"]] {
+            try start()
+            installHeaderSession()
+            let before = SuperTokens.getSessionSnapshot()
+            let refresh = try beginRefresh()
+            refresh.call.respond(200, rotation("1").filter { !missing.contains($0.key) })
+
+            assertRefreshFailed(refresh.outcome)
+            XCTAssertEqual(SuperTokens.getSessionSnapshot(), before, "missing \(missing)")
+            XCTAssertEqual(events, [], "missing \(missing)")
+            XCTAssertEqual(postHooks, 0, "missing \(missing)")
+
+            let retry = try beginRefresh()
+            XCTAssertEqual(retry.call.request.value(forHTTPHeaderField: "Authorization"), "Bearer refresh-0")
+            retry.call.respond(200, rotation("2"))
+            assertRefreshed(retry.outcome)
+            assertStored(access: "access-2", refresh: "refresh-2", front: front("2"))
+        }
+    }
+
+    func testCookieRefreshDoesNotRequireTokenHeaders() throws {
+        // The access token header is sent when the backend enables exposeAccessTokenToFrontendInCookieBasedAuth.
+        for headers in [["front-token": front("1")], accessOnly("1")] {
+            try start(.cookie)
+            installCookieSession()
+            let refresh = try beginRefresh()
+            XCTAssertNil(refresh.call.request.value(forHTTPHeaderField: "Authorization"))
+            refresh.call.respond(200, headers)
+
+            assertRefreshed(refresh.outcome)
+            assertStored(access: headers["st-access-token"], refresh: nil, front: front("1"))
+            XCTAssertEqual(events, [.ACCESS_TOKEN_PAYLOAD_UPDATED, .REFRESH_SESSION])
+        }
+    }
+
+    // The backend answers 200 without any tokens after clearing duplicate cookies from an older cookie domain.
+    func testCookieRefreshWithoutAnyTokensDoesNotReportSignOut() throws {
+        try start(.cookie)
+        installCookieSession()
+        let before = SuperTokens.getSessionSnapshot()
+        let refresh = try beginRefresh()
+        refresh.call.respond(200)
+
+        assertRefreshed(refresh.outcome)
+        XCTAssertEqual(SuperTokens.getSessionSnapshot(), before)
+        XCTAssertEqual(events, [.REFRESH_SESSION])
+    }
+
+    // The backend blanks the header tokens when it moves a session to cookies.
+    func testRefreshCanMoveHeaderSessionToCookies() throws {
+        try start(.cookie)
+        installHeaderSession()
+        let refresh = try beginRefresh()
+        refresh.call.respond(200, ["st-access-token": "", "st-refresh-token": "", "front-token": front("1")])
+
+        assertRefreshed(refresh.outcome)
+        assertStored(access: nil, refresh: nil, front: front("1"))
+    }
+
+    // MARK: Failed refreshes
+
+    func testServerErrorAndTimeoutKeepSessionWithoutEvents() throws {
+        for method in [SuperTokensTokenTransferMethod.header, .cookie] {
+            for respond in [{ $0.respond(503) }, { $0.fail(.timedOut) }] as [(HeldTransport.Call) -> Void] {
+                try start(method)
+                if method == .header { installHeaderSession() } else { installCookieSession() }
+                let before = SuperTokens.getSessionSnapshot()
+                let refresh = try beginRefresh()
+                respond(refresh.call)
+
+                assertRefreshFailed(refresh.outcome)
+                XCTAssertEqual(SuperTokens.getSessionSnapshot(), before)
+                XCTAssertEqual(events, [])
+            }
+        }
+    }
+
+    func testUnauthorisedRefreshClearsSessionAndReportsItOnce() throws {
+        for method in [SuperTokensTokenTransferMethod.header, .cookie] {
+            for headers in [[:], ["front-token": "remove"]] {
+                try start(method)
+                if method == .header { installHeaderSession() } else { installCookieSession() }
+                let refresh = try beginRefresh()
+                refresh.call.respond(401, headers)
+                wait(for: [refresh.outcome.finished], timeout: 3)
+
+                assertStored(access: nil, refresh: nil, front: nil)
+                XCTAssertFalse(SuperTokens.doesSessionExist())
+                XCTAssertEqual(events, [.UNAUTHORISED])
+            }
+        }
+    }
+
+    // MARK: Concurrent callers
+
+    func testConcurrentCallersShareOneOvertakenRefresh() throws {
+        try start()
+        installHeaderSession()
+        let requests = try (0..<4).map { try beginRequest("/protected/\($0)") }
+        requests.forEach { $0.respond(401) }
+        let refresh = try transport.next(refreshPath)
+        try beginRequest().respond(200, accessOnly("updated"))
+        refresh.respond(200, rotation("1"))
+
+        for index in 0..<4 {
+            let retry = try transport.next("/protected/\(index)")
+            XCTAssertEqual(retry.request.value(forHTTPHeaderField: "Authorization"), "Bearer access-updated")
+            retry.respond()
+        }
+        XCTAssertEqual(transport.count(refreshPath), 1)
+        assertStored(access: "access-updated", refresh: "refresh-1", front: front("updated"))
+    }
+}

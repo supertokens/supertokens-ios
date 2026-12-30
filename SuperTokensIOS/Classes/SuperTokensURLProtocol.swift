@@ -176,12 +176,19 @@ public class SuperTokensURLProtocol: URLProtocol {
             data, response, error in
             
             if let httpResponse: HTTPURLResponse = response as? HTTPURLResponse {
+                let saveTokens = { (keepsAccessToken: Bool) -> SessionTokenUpdateResult in
+                    if isRefreshRequest && Utils.isIncompleteRefresh(request: apiRequest, httpResponse: httpResponse) {
+                        return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
+                    }
+                    return Utils.saveTokenFromHeadersWithoutFiringEvent(httpResponse: httpResponse, isRefreshResponse: isRefreshRequest, keepsAccessToken: keepsAccessToken)
+                }
                 let tokenUpdate = SessionStateCoordinator.applyResponse(
                     expectedGeneration: requestGeneration,
                     requestSequence: requestSequence,
-                    allowOutOfOrder: { Utils.responseStartsNewSession(httpResponse: httpResponse, isRefreshResponse: isRefreshRequest) }
+                    allowOutOfOrder: { Utils.responseStartsNewSession(httpResponse: httpResponse, isRefreshResponse: isRefreshRequest) },
+                    applyOvertakenRefresh: isRefreshRequest ? { saveTokens(true) } : nil
                 ) {
-                    Utils.saveTokenFromHeadersWithoutFiringEvent(httpResponse: httpResponse, isRefreshResponse: isRefreshRequest)
+                    saveTokens(false)
                 }
 
                 if case .failed(let committedGeneration) = tokenUpdate {
@@ -429,12 +436,11 @@ public class SuperTokensURLProtocol: URLProtocol {
                     }
 
                     let isUnauthorised = httpResponse.statusCode == SuperTokens.config!.sessionExpiredStatusCode
-                    let tokenUpdate = runRefreshApplicationCallback { SessionStateCoordinator.applyResponse(
-                        expectedGeneration: refreshGeneration,
-                        requestSequence: refreshSequence,
-                        allowOutOfOrder: { Utils.responseStartsNewSession(httpResponse: httpResponse, isRefreshResponse: true) }
-                    ) {
-                        let result = Utils.saveTokenFromHeadersWithoutFiringEvent(httpResponse: httpResponse, isRefreshResponse: true)
+                    let isIncomplete = Utils.isIncompleteRefresh(request: refreshRequest, httpResponse: httpResponse)
+                    let saveTokens = { (keepsAccessToken: Bool) -> SessionTokenUpdateResult in
+                        let result = isIncomplete
+                            ? SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
+                            : Utils.saveTokenFromHeadersWithoutFiringEvent(httpResponse: httpResponse, isRefreshResponse: true, keepsAccessToken: keepsAccessToken)
                         guard result.success else { return result }
 
                         if isUnauthorised && httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey) == nil {
@@ -442,6 +448,14 @@ public class SuperTokensURLProtocol: URLProtocol {
                         }
 
                         return result
+                    }
+                    let tokenUpdate = runRefreshApplicationCallback { SessionStateCoordinator.applyResponse(
+                        expectedGeneration: refreshGeneration,
+                        requestSequence: refreshSequence,
+                        allowOutOfOrder: { Utils.responseStartsNewSession(httpResponse: httpResponse, isRefreshResponse: true) },
+                        applyOvertakenRefresh: { saveTokens(true) }
+                    ) {
+                        saveTokens(false)
                     } }
 
                     switch tokenUpdate {
@@ -455,6 +469,11 @@ public class SuperTokensURLProtocol: URLProtocol {
                         completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: .API_ERROR, error: SuperTokensError.generalError(message: "Could not update session storage")))
                         return
                     case .applied(let shouldFirePayloadUpdated, let committedGeneration):
+                        if isIncomplete && httpResponse.statusCode < 300 {
+                            completeRefresh(expectedEpoch: currentRefreshEpoch, UnauthorisedResponse(status: .API_ERROR, error: SuperTokensError.apiError(message: "Refresh API response did not include all session tokens")))
+                            return
+                        }
+
                         if shouldFirePayloadUpdated {
                             runRefreshApplicationCallback {
                                 SessionStateCoordinator.emitLifecycle(.ACCESS_TOKEN_PAYLOAD_UPDATED, expectedGeneration: committedGeneration)
@@ -466,12 +485,13 @@ public class SuperTokensURLProtocol: URLProtocol {
                             return
                         }
 
-                        let frontTokenInHeaders = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey)
+                        // Only a 401 ends the session without an explicit "remove".
+                        let frontTokenInHeaders = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey) ?? (isUnauthorised ? "remove" : nil)
                         runRefreshApplicationCallback {
                             Utils.fireSessionUpdateEventsIfNecessary(
                                 wasLoggedIn: preRequestLocalSessionState.status == .EXISTS,
                                 status: httpResponse.statusCode,
-                                frontTokenheaderFromResponse: frontTokenInHeaders == nil ? "remove" : frontTokenInHeaders!,
+                                frontTokenheaderFromResponse: frontTokenInHeaders,
                                 generation: committedGeneration
                             )
                         }
