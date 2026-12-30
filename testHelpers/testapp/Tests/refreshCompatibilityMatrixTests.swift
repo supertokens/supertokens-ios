@@ -103,7 +103,7 @@ final class RefreshCompatibilityMatrixTests: XCTestCase {
         let completed = expectation(description: label)
         completed.assertForOverFulfill = true
         session.dataTask(with: URL(string: "https://api.example.com/protected")!) { _, response, error in
-            if status >= 300 {
+            if status >= 300 || frontKind == .absent {
                 let expectedError = SuperTokensError.apiError(message: "") as NSError
                 XCTAssertEqual((error as NSError?)?.domain, expectedError.domain, label)
                 XCTAssertEqual((error as NSError?)?.code, expectedError.code, label)
@@ -122,14 +122,15 @@ final class RefreshCompatibilityMatrixTests: XCTestCase {
         XCTAssertEqual(SuperTokens.getAntiCSRF(), clears ? nil : (rotates ? "new-csrf" : "old-csrf"), label)
         var expected: [Observation] = []
         if rotates { expected.append(.event(.ACCESS_TOKEN_PAYLOAD_UPDATED)) }
-        else { expected.append(.event(status == 419 ? .UNAUTHORISED : .SIGN_OUT)) }
-        if status == 200 {
+        else if clears { expected.append(.event(status == 419 ? .UNAUTHORISED : .SIGN_OUT)) }
+        let succeeds = status == 200 && frontKind != .absent
+        if succeeds {
             expected.append(.post)
             if !clears { expected.append(.event(.REFRESH_SESSION)) }
         }
         lock.lock(); let actual = observations; let actualRequests = requests; let actualRefreshes = refreshes; lock.unlock()
         XCTAssertEqual(actual, expected, label)
         XCTAssertEqual(actualRefreshes, 1, label)
-        XCTAssertEqual(actualRequests, status == 200 && !clears ? 2 : 1, label)
+        XCTAssertEqual(actualRequests, succeeds && !clears ? 2 : 1, label)
     }
 }

@@ -41,13 +41,15 @@ internal struct SessionTokenUpdateResult {
     let didMutateSession: Bool
     let clearsSession: Bool
     let startsNewSession: Bool
+    let updatesRefreshToken: Bool
 
-    init(success: Bool, shouldFirePayloadUpdated: Bool, didMutateSession: Bool, clearsSession: Bool, startsNewSession: Bool = false) {
+    init(success: Bool, shouldFirePayloadUpdated: Bool, didMutateSession: Bool, clearsSession: Bool, startsNewSession: Bool = false, updatesRefreshToken: Bool = false) {
         self.success = success
         self.shouldFirePayloadUpdated = shouldFirePayloadUpdated
         self.didMutateSession = didMutateSession
         self.clearsSession = clearsSession
         self.startsNewSession = startsNewSession
+        self.updatesRefreshToken = updatesRefreshToken
     }
 }
 
@@ -68,6 +70,14 @@ internal class SessionStateCoordinator {
     private static var generation: UInt64 = 0
     private static var nextRequestSequence: UInt64 = 0
     private static var lastAppliedRequestSequence: UInt64 = 0
+    // Tracked separately because access-only responses must not outrank a refresh token rotation.
+    private static var lastAppliedRefreshSequence: UInt64 = 0
+
+    private static func startNewGeneration() {
+        generation &+= 1
+        lastAppliedRequestSequence = 0
+        lastAppliedRefreshSequence = 0
+    }
 
     internal static func snapshot<T>(_ body: () -> T) -> (value: T, generation: UInt64) {
         lock.lock()
@@ -150,8 +160,7 @@ internal class SessionStateCoordinator {
         }
         // Keep the check and outer transaction atomic; release before callbacks.
         mutationDepth += 1
-        generation &+= 1
-        lastAppliedRequestSequence = 0
+        startNewGeneration()
         let success = body()
         mutationDepth -= 1
         let callbacks = Array(listeners.values)
@@ -167,8 +176,7 @@ internal class SessionStateCoordinator {
             lock.unlock()
             return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
         }
-        generation &+= 1
-        lastAppliedRequestSequence = 0
+        startNewGeneration()
         mutationDepth += 1
         let result = body()
         mutationDepth -= 1
@@ -183,7 +191,9 @@ internal class SessionStateCoordinator {
         return result
     }
 
-    internal static func applyResponse(expectedGeneration: UInt64, requestSequence: UInt64, allowOutOfOrder: (() -> Bool)? = nil, _ body: () -> SessionTokenUpdateResult) -> SessionResponseUpdateResult {
+    /// `applyOvertakenRefresh` replaces `body` for a refresh response that arrives after a later
+    /// request already updated the access token. It is skipped if a later refresh token is stored.
+    internal static func applyResponse(expectedGeneration: UInt64, requestSequence: UInt64, allowOutOfOrder: (() -> Bool)? = nil, applyOvertakenRefresh: (() -> SessionTokenUpdateResult)? = nil, _ body: () -> SessionTokenUpdateResult) -> SessionResponseUpdateResult {
         lock.lock()
 
         guard generation == expectedGeneration else {
@@ -191,17 +201,18 @@ internal class SessionStateCoordinator {
             return .staleGeneration
         }
 
-        guard requestSequence >= lastAppliedRequestSequence || allowOutOfOrder?() == true else {
+        let isInOrder = requestSequence >= lastAppliedRequestSequence || allowOutOfOrder?() == true
+        let overtakenRefresh = requestSequence >= lastAppliedRefreshSequence ? applyOvertakenRefresh : nil
+        guard isInOrder || overtakenRefresh != nil else {
             lock.unlock()
             return .outOfOrder
         }
 
         mutationDepth += 1
-        let result = body()
+        let result = isInOrder ? body() : overtakenRefresh!()
         mutationDepth -= 1
         guard result.success else {
-            generation &+= 1
-            lastAppliedRequestSequence = 0
+            startNewGeneration()
             let callbacks = Array(listeners.values)
             let committedGeneration = generation
             let state = callbacks.isEmpty ? nil : readSessionSnapshot()
@@ -212,10 +223,12 @@ internal class SessionStateCoordinator {
 
         if result.didMutateSession {
             if result.clearsSession || result.startsNewSession {
-                generation &+= 1
-                lastAppliedRequestSequence = 0
+                startNewGeneration()
             } else {
-                lastAppliedRequestSequence = requestSequence
+                lastAppliedRequestSequence = max(lastAppliedRequestSequence, requestSequence)
+                if result.updatesRefreshToken {
+                    lastAppliedRefreshSequence = requestSequence
+                }
             }
         }
 
@@ -235,8 +248,7 @@ internal class SessionStateCoordinator {
 
     internal static func resetForTests() {
         lock.lock()
-        generation &+= 1
-        lastAppliedRequestSequence = 0
+        startNewGeneration()
         listeners.removeAll()
         lifecycleListeners.removeAll()
         beforeLifecycleDeliveryForTests = nil
@@ -480,12 +492,52 @@ internal class Utils {
         }.success
     }
 
-    internal static func saveTokenFromHeadersWithoutFiringEvent(httpResponse: HTTPURLResponse, isRefreshResponse: Bool = false) -> SessionTokenUpdateResult {
+    /// Whether the backend received `refreshToken`, the stored one read when the request was built. The app can set
+    /// its own Authorization header, so the presence of a Bearer token doesn't make this a header session.
+    internal static func carriesRefreshToken(_ refreshToken: String?, request: URLRequest) -> Bool {
+        guard let refreshToken else { return false }
+        return request.value(forHTTPHeaderField: "Authorization") == "Bearer \(refreshToken)"
+    }
+
+    /// Whether the response to a refresh that carried the stored refresh token lacks tokens it needs. Storing the new
+    /// access token without its refresh token is unsafe: using it makes the backend treat the old refresh token as stolen.
+    internal static func isIncompleteRefresh(httpResponse: HTTPURLResponse) -> Bool {
+        let accessToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.accessTokenHeaderKey) ?? ""
+        let refreshToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.refreshTokenHeaderKey)
+        let frontToken = httpResponse.value(forHTTPHeaderField: SuperTokensConstants.frontTokenHeaderKey)
+
+        if frontToken == "remove" { return false }
+        let hasFrontToken = frontToken.map(FrontToken.isWellFormed) ?? false
+        guard let refreshToken else {
+            // A front token alone means that the session moved to cookies. Errors normally carry no tokens.
+            return !accessToken.isEmpty || (!hasFrontToken && httpResponse.statusCode < 300)
+        }
+        // An empty refresh token is how the backend clears it when moving the session to cookies.
+        return !hasFrontToken || (accessToken.isEmpty && !refreshToken.isEmpty)
+    }
+
+    /// `keepsAccessToken` stores only the refresh token when the response carries one. The stored access and
+    /// front tokens then stay paired with each other, and the backend accepts them alongside the new refresh token.
+    ///
+    /// `isIncompleteRefresh` stores nothing unless there is a new refresh token, which is kept because the backend may
+    /// already have retired the old one. The front token is left alone so that the next expiry check refreshes again.
+    internal static func saveTokenFromHeadersWithoutFiringEvent(httpResponse: HTTPURLResponse, isRefreshResponse: Bool = false, keepsAccessToken: Bool = false, isIncompleteRefresh: Bool = false) -> SessionTokenUpdateResult {
         guard var headerFields: [String: String] = httpResponse.allHeaderFields as? [String: String] else {
             return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
         }
 
         headerFields.lowerCaseKeys()
+
+        if isIncompleteRefresh {
+            guard headerFields[SuperTokensConstants.refreshTokenHeaderKey]?.isEmpty == false,
+                  httpResponse.statusCode != SuperTokens.config!.sessionExpiredStatusCode else {
+                return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
+            }
+            headerFields[SuperTokensConstants.frontTokenHeaderKey] = nil
+            if headerFields[SuperTokensConstants.accessTokenHeaderKey]?.isEmpty == true {
+                headerFields[SuperTokensConstants.accessTokenHeaderKey] = nil
+            }
+        }
 
         let startsNewSession = responseStartsNewSession(headerFields: headerFields, isRefreshResponse: isRefreshResponse)
 
@@ -506,8 +558,9 @@ internal class Utils {
 
         var shouldFirePayloadUpdated = false
         var didMutateSession = false
+        let refreshTokenFromHeaders = headerFields[SuperTokensConstants.refreshTokenHeaderKey]
         
-        if let refreshToken: String = headerFields[SuperTokensConstants.refreshTokenHeaderKey] {
+        if let refreshToken = refreshTokenFromHeaders {
             didMutateSession = true
             guard Utils.setToken(tokenType: .refresh, value: refreshToken) else {
                 SDKStorage.clearSessionStorage()
@@ -515,6 +568,10 @@ internal class Utils {
             }
         }
         
+        if keepsAccessToken, refreshTokenFromHeaders?.isEmpty == false {
+            return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false, updatesRefreshToken: true)
+        }
+
         if let accessToken: String = headerFields[SuperTokensConstants.accessTokenHeaderKey] {
             didMutateSession = true
             guard Utils.setToken(tokenType: .access, value: accessToken) else {
@@ -543,7 +600,7 @@ internal class Utils {
             }
         }
 
-        return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: shouldFirePayloadUpdated, didMutateSession: didMutateSession, clearsSession: false, startsNewSession: startsNewSession)
+        return SessionTokenUpdateResult(success: true, shouldFirePayloadUpdated: shouldFirePayloadUpdated, didMutateSession: didMutateSession, clearsSession: false, startsNewSession: startsNewSession, updatesRefreshToken: isRefreshResponse || refreshTokenFromHeaders != nil)
     }
 
     internal static func responseStartsNewSession(httpResponse: HTTPURLResponse, isRefreshResponse: Bool = false) -> Bool {
