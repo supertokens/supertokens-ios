@@ -28,7 +28,7 @@ internal class AntiCSRF {
         return SessionStateCoordinator.legacyMutation {
             guard associatedAccessTokenUpdate != nil else { return true }
             guard SDKStorage.set(antiCSRFUserDefaultsKey, value: antiCSRFToken) else {
-                SDKStorage.clearSessionStorage()
+                SDKStorage.clearAfterFailedWrite()
                 return false
             }
             return true

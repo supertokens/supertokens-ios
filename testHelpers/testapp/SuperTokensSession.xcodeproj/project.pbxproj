@@ -23,6 +23,7 @@
 		C0FFEE032AB2F6D400FB772D /* sessionGenerationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE042AB2F6D400FB772D /* sessionGenerationTests.swift */; };
 		C0FFEE052AB2F6D400FB772D /* refreshCompatibilityMatrixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE062AB2F6D400FB772D /* refreshCompatibilityMatrixTests.swift */; };
 		C0FFEE072AB2F6D400FB772D /* refreshReliabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE082AB2F6D400FB772D /* refreshReliabilityTests.swift */; };
+		C0FFEE092AB2F6D400FB772D /* keychainLockedDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0A2AB2F6D400FB772D /* keychainLockedDeviceTests.swift */; };
 		B9DA5DC12968303E003EC794 /* sessionTestsWithHeaders.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9DA5DC02968303E003EC794 /* sessionTestsWithHeaders.swift */; };
 /* End PBXBuildFile section */
 
@@ -63,6 +64,7 @@
 		C0FFEE042AB2F6D400FB772D /* sessionGenerationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = sessionGenerationTests.swift; sourceTree = "<group>"; };
 		C0FFEE062AB2F6D400FB772D /* refreshCompatibilityMatrixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = refreshCompatibilityMatrixTests.swift; sourceTree = "<group>"; };
 		C0FFEE082AB2F6D400FB772D /* refreshReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = refreshReliabilityTests.swift; sourceTree = "<group>"; };
+		C0FFEE0A2AB2F6D400FB772D /* keychainLockedDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = keychainLockedDeviceTests.swift; sourceTree = "<group>"; };
 		B9DA5DC02968303E003EC794 /* sessionTestsWithHeaders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = sessionTestsWithHeaders.swift; sourceTree = "<group>"; };
 		E35A7D85714018E880278378 /* Pods-SuperTokensSession_Tests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-SuperTokensSession_Tests.debug.xcconfig"; path = "Target Support Files/Pods-SuperTokensSession_Tests/Pods-SuperTokensSession_Tests.debug.xcconfig"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -145,6 +147,7 @@
 				C0FFEE042AB2F6D400FB772D /* sessionGenerationTests.swift */,
 				C0FFEE062AB2F6D400FB772D /* refreshCompatibilityMatrixTests.swift */,
 				C0FFEE082AB2F6D400FB772D /* refreshReliabilityTests.swift */,
+				C0FFEE0A2AB2F6D400FB772D /* keychainLockedDeviceTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -375,6 +378,7 @@
 				C0FFEE032AB2F6D400FB772D /* sessionGenerationTests.swift in Sources */,
 				C0FFEE052AB2F6D400FB772D /* refreshCompatibilityMatrixTests.swift in Sources */,
 				C0FFEE072AB2F6D400FB772D /* refreshReliabilityTests.swift in Sources */,
+				C0FFEE092AB2F6D400FB772D /* keychainLockedDeviceTests.swift in Sources */,
 				13089062242A62A70063D4D2 /* sessionTests.swift in Sources */,
 				B9DA5DC12968303E003EC794 /* sessionTestsWithHeaders.swift in Sources */,
 			);

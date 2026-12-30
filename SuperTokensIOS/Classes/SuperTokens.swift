@@ -103,6 +103,8 @@ public class SuperTokens {
         SuperTokens.isInitCalled = true
     }
     
+    /// Returns true if a session is stored but can't be read until the device is unlocked.
+    /// `getAccessToken()` returns nil in that case, and throwing methods report the reason.
     public static func doesSessionExist() -> Bool {
         let sessionSnapshot = SessionStateCoordinator.snapshot {
             (tokenInfo: FrontToken.getToken(), localState: Utils.getLocalSessionState())
@@ -110,12 +112,14 @@ public class SuperTokens {
         let tokenInfo = sessionSnapshot.value.tokenInfo
         
         if tokenInfo == nil {
-            return false
+            return sessionSnapshot.isStorageUnavailable
         }
         
         let currentTimeInMillis: Int = Int(Date().timeIntervalSince1970 * 1000)
         
         if let accessTokenExpiry: Int = tokenInfo!["ate"] as? Int, accessTokenExpiry < currentTimeInMillis {
+            guard SDKStorage.canUpdateSession() else { return true }
+
             let executionSemaphore = DispatchSemaphore(value: 0)
             var shouldRetry: Bool = false
             var error: Error?
@@ -150,7 +154,14 @@ public class SuperTokens {
     
     public static func signOut(completionHandler: @escaping (Error?) -> Void) {
         let generation = SessionStateCoordinator.snapshot { () }.generation
-        if !doesSessionExist() {
+        let sessionExists = doesSessionExist()
+
+        guard SDKStorage.canUpdateSession() else {
+            completionHandler(SDKStorage.unavailableError)
+            return
+        }
+
+        if !sessionExists {
             SessionStateCoordinator.emitLifecycle(.SIGN_OUT, expectedGeneration: generation)
             completionHandler(nil)
             return
@@ -279,11 +290,12 @@ public class SuperTokens {
     }
     
     public static func getUserId() throws -> String {
-        let userId = SessionStateCoordinator.snapshot {
+        let sessionSnapshot = SessionStateCoordinator.snapshot {
             FrontToken.getToken()?["uid"] as? String
-        }.value
+        }
 
-        guard let userId else {
+        guard let userId = sessionSnapshot.value else {
+            if sessionSnapshot.isStorageUnavailable { throw SDKStorage.unavailableError }
             throw SuperTokensError.illegalAccess(message: "No session exists")
         }
         
@@ -303,6 +315,7 @@ public class SuperTokens {
         let tokenInfo = sessionSnapshot.value.tokenInfo
 
         guard let tokenInfo else {
+            if sessionSnapshot.isStorageUnavailable { throw SDKStorage.unavailableError }
             throw SuperTokensError.illegalAccess(message: "No session exists")
         }
         
@@ -364,6 +377,7 @@ public class SuperTokens {
     }
 
     /// No network. Contains sensitive raw credentials, including the refresh token.
+    /// Its values are nil while storage is unavailable, even if `doesSessionExist()` returns true.
     public static func getSessionSnapshot() -> SessionSnapshot {
         return SessionStateCoordinator.sessionSnapshot()
     }
@@ -418,7 +432,8 @@ public class SuperTokens {
     ///
     /// - Returns: `true` on success. Returns `false` without writing anything if
     ///   `initialize()` has not been called, if `accessToken`/`refreshToken`/
-    ///   `frontToken` is empty, or if `frontToken` is malformed. On any write
+    ///   `frontToken` is empty, if `frontToken` is malformed, or if storage is
+    ///   unavailable until the device is unlocked. On any other write
     ///   failure, session storage cleanup is attempted and `false` is returned.
     ///   Storage removal can itself fail (e.g. a locked keychain), so callers must
     ///   not assume a `false` return means storage is empty or a previous session
@@ -441,9 +456,9 @@ public class SuperTokens {
 
         let result = SessionStateCoordinator.performAuthoritativeMutation(expectedGeneration: expectedGeneration) {
             // Intentionally does NOT fire a session-lifecycle event; callers own semantic events.
-            guard Utils.setToken(tokenType: .refresh, value: refreshToken) else {
-                SDKStorage.clearSessionStorage()
-                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: true, clearsSession: false)
+            guard SDKStorage.canUpdateSession(), Utils.setToken(tokenType: .refresh, value: refreshToken) else {
+                SDKStorage.clearAfterFailedWrite()
+                return SessionTokenUpdateResult(success: false, shouldFirePayloadUpdated: false, didMutateSession: false, clearsSession: false)
             }
             guard Utils.setToken(tokenType: .access, value: accessToken) else {
                 SDKStorage.clearSessionStorage()
